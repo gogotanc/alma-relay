@@ -19,7 +19,7 @@ import { clampBatch } from './apns.mjs';
 const SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 /** Google issues 1-hour access tokens; renew well before. */
-const EARLY_RENEW_MS = 5 * 60 * 1000;
+export const FCM_EARLY_RENEW_MS = 5 * 60 * 1000;
 /** FCM's data payload limit is 4096 bytes. */
 const MAX_DATA_BYTES = 4000;
 
@@ -46,17 +46,18 @@ function pemToPkcs8(pem) {
 
 /** Mints and caches the OAuth access token FCM wants in `authorization`. */
 export class FcmSender {
-    constructor({ clientEmail, privateKey, projectId }) {
+    constructor({ clientEmail, privateKey, projectId, now = Date.now }) {
         if (!clientEmail || !privateKey || !projectId) throw new Error('FCM sender needs client_email, private_key and project_id');
         this.clientEmail = clientEmail;
         this.pem = privateKey;
         this.projectId = projectId;
+        this.now = now;
         this.cryptoKey = null;
         this.cached = null; // {token, expiresAt}
         this.pending = null;
     }
 
-    async assertion(now = Date.now()) {
+    async assertion(now = this.now()) {
         if (!this.cryptoKey) {
             this.cryptoKey = await crypto.subtle.importKey('pkcs8', pemToPkcs8(this.pem), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
         }
@@ -68,9 +69,10 @@ export class FcmSender {
         return `${signingInput}.${b64url(sig)}`;
     }
 
-    async token(fetchImpl = fetch) {
-        const now = Date.now();
-        if (this.cached && now < this.cached.expiresAt - EARLY_RENEW_MS) return this.cached.token;
+    /** The cached `{token, expiresAt}` while fresh, else a newly exchanged one. */
+    async current(fetchImpl = fetch) {
+        const now = this.now();
+        if (this.cached && now < this.cached.expiresAt - FCM_EARLY_RENEW_MS) return this.cached;
         // One exchange at a time: a burst of pushes shares it.
         if (!this.pending) {
             this.pending = (async () => {
@@ -84,12 +86,71 @@ export class FcmSender {
                     throw new Error(`FCM auth failed: ${res.status} ${json.error || ''}`.trim());
                 }
                 this.cached = { token: json.access_token, expiresAt: now + (Number(json.expires_in) || 3600) * 1000 };
-                return json.access_token;
+                return this.cached;
             })().finally(() => {
                 this.pending = null;
             });
         }
         return this.pending;
+    }
+
+    async token(fetchImpl = fetch) {
+        return (await this.current(fetchImpl)).token;
+    }
+
+    /** Replace `rejected` once if Google refused it (HTTP 401), unless a newer token already landed. */
+    async refresh(rejected, fetchImpl = fetch) {
+        if (this.cached && this.cached.token === rejected) this.cached = null;
+        return (await this.current(fetchImpl)).token;
+    }
+
+    get endpoint() {
+        return `https://fcm.googleapis.com/v1/projects/${this.projectId}/messages:send`;
+    }
+}
+
+/**
+ * Shared FCM OAuth access token backed by a single deployment-wide source
+ * (the Cloudflare edition's token Durable Object), avoiding cold-isolate
+ * RSA-2048 signing and Google OAuth round-trips.
+ */
+export class SharedFcmSender {
+    constructor({ projectId, fetchToken, now = Date.now }) {
+        if (!projectId || typeof fetchToken !== 'function') throw new Error('Shared FCM sender needs projectId and fetchToken');
+        this.projectId = projectId;
+        this.fetchToken = fetchToken;
+        this.now = now;
+        this.cached = null; // {token, expiresAt}
+        this.inflight = null;
+    }
+
+    async token() {
+        if (this.cached && this.now() < this.cached.expiresAt - FCM_EARLY_RENEW_MS) return this.cached.token;
+        return (await this.load(null)).token;
+    }
+
+    async refresh(rejected) {
+        if (this.inflight) await this.inflight.catch(() => {});
+        if (this.cached && this.cached.token !== rejected && this.now() < this.cached.expiresAt - FCM_EARLY_RENEW_MS) {
+            return this.cached.token;
+        }
+        return (await this.load(rejected)).token;
+    }
+
+    load(rejected) {
+        if (!this.inflight) {
+            this.inflight = (async () => {
+                const got = await this.fetchToken(rejected);
+                if (!got || typeof got.token !== 'string' || typeof got.expiresAt !== 'number') {
+                    throw new Error('FCM token source returned no token');
+                }
+                this.cached = { token: got.token, expiresAt: got.expiresAt };
+                return this.cached;
+            })().finally(() => {
+                this.inflight = null;
+            });
+        }
+        return this.inflight;
     }
 
     get endpoint() {
@@ -148,21 +209,64 @@ export function fcmResult(status, bodyText) {
     return { status, reason: typeof reason === 'string' ? reason : undefined };
 }
 
+/** Validate and serialize one Android notification in a single JSON pass. */
+export function prepareFcmNotification(n) {
+    if (!n || typeof n !== 'object') return { error: 'BadNotification', body: '' };
+    if (typeof n.token !== 'string' || !FCM_TOKEN_RE.test(n.token)) return { error: 'BadDeviceToken', body: '' };
+    const data = n.payload?.data;
+    if (!data || typeof data !== 'object') return { error: 'PayloadEmpty', body: '' };
+    for (const k in data) {
+        if (Object.prototype.hasOwnProperty.call(data, k) && typeof data[k] !== 'string') {
+            return { error: 'BadPayload', body: '' };
+        }
+    }
+    const dataJson = JSON.stringify(data);
+    if (fcmEncoder.encode(dataJson).length > MAX_DATA_BYTES) return { error: 'PayloadTooLarge', body: '' };
+    const androidJson =
+        typeof n.collapseId === 'string' && n.collapseId
+            ? `{"priority":"HIGH","ttl":"86400s","collapse_key":${JSON.stringify(n.collapseId.slice(0, 64))}}`
+            : '{"priority":"HIGH","ttl":"86400s"}';
+    return { error: null, body: `{"message":{"token":${JSON.stringify(n.token)},"data":${dataJson},"android":${androidJson}}}` };
+}
+
 /** Deliver Android notifications concurrently in frame order. Never throws: a failure becomes `{status: 0, reason}`. */
 export async function sendFcm(sender, notifications, fetchImpl = fetch) {
     const endpoint = sender.endpoint;
+    const prepared = notifications.map(n => ({ n, ...prepareFcmNotification(n) }));
+    const hasValid = prepared.some(p => !p.error);
+    if (!hasValid) {
+        return prepared.map(p => ({ token: typeof p.n?.token === 'string' ? p.n.token : '', status: 400, reason: p.error }));
+    }
+    let sharedAuth = null;
+    let authErr = null;
+    try {
+        sharedAuth = await sender.token(fetchImpl);
+    } catch (err) {
+        authErr = err instanceof Error ? err.message : String(err);
+    }
     return Promise.all(
-        notifications.map(async n => {
-            const invalid = validateFcmNotification(n);
-            if (invalid) return { token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: invalid };
+        prepared.map(async ({ n, error, body }) => {
+            if (error) return { token: typeof n?.token === 'string' ? n.token : '', status: 400, reason: error };
+            if (authErr !== null) return { token: n.token, status: 0, reason: authErr };
             try {
-                const auth = await sender.token(fetchImpl);
-                const res = await fetchImpl(endpoint, {
-                    method: 'POST',
-                    headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
-                    body: JSON.stringify(fcmMessage(n)),
-                });
-                return { token: n.token, ...fcmResult(res.status, await res.text()) };
+                const post = async auth => {
+                    const res = await fetchImpl(endpoint, {
+                        method: 'POST',
+                        headers: { authorization: `Bearer ${auth}`, 'content-type': 'application/json' },
+                        body,
+                    });
+                    if (res.status === 200) {
+                        res.body?.cancel?.().catch(() => {});
+                        return { status: 200 };
+                    }
+                    return fcmResult(res.status, await res.text());
+                };
+                let result = await post(sharedAuth);
+                if (result.status === 401 && typeof sender.refresh === 'function') {
+                    const fresh = await sender.refresh(sharedAuth, fetchImpl);
+                    result = await post(fresh);
+                }
+                return { token: n.token, ...result };
             } catch (err) {
                 return { token: n.token, status: 0, reason: err instanceof Error ? err.message : String(err) };
             }

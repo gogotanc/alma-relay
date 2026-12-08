@@ -37,17 +37,19 @@ import {
     AckBatcher,
     BIN,
     BODY_SLICE,
-    BODY_WINDOW,
     VERSION,
     ackEagerForWindow,
     authorize,
     bearerOf,
+    bodyWindow,
     closeReason,
-    decodeBinary,
+    decodeBinaryInto,
     encodeBinary,
     encodeBinaryPre,
     encodeId,
     formatAck,
+    formatHcancel,
+    formatHreqend,
     isTokenHash,
     negotiateProtocol,
     parseClientPath,
@@ -82,6 +84,8 @@ const STALL_MS = limit(env.STALL_TIMEOUT_S, 60) * 1000; // a phone that drains n
 const RELAY_PROTOCOL = negotiateProtocol(env.RELAY_PROTOCOL || PROTOCOL);
 // Protocol 3: how far ahead of the relay's acks a desktop may send on one stream.
 const STREAM_WINDOW = streamWindow(env.FLOW_STREAM_WINDOW_KB);
+// Protocol 2: how far ahead of the desktop's `hack`s the relay streams a request body.
+const BODY_WINDOW = bodyWindow(env.FLOW_BODY_WINDOW_KB);
 const HEAD_TIMEOUT_MS = 120_000; // waiting for the desktop to answer
 const REGISTER_TIMEOUT_MS = 10_000; // an agent socket must register within this
 const PING_INTERVAL_MS = 30_000;
@@ -306,6 +310,93 @@ let bufferedBodies = 0;
 
 const sha256 = s => createHash('sha256').update(s).digest('hex');
 
+const SEND_BIN = Object.freeze({ binary: true });
+const SEND_TXT = Object.freeze({ binary: false });
+const ROOT_BODY = `Alma relay ${VERSION} is running.\nUse this address in Alma → Settings → Remote Access → Use a self-hosted relay.\n`;
+const JSON_CORS_HEADERS = Object.freeze({ 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+const TEXT_HEADERS = Object.freeze({ 'content-type': 'text/plain; charset=utf-8' });
+const OFFLINE_BODY = JSON.stringify({ error: 'Desktop is offline or the connect code is invalid' });
+const NOT_FOUND_BODY = JSON.stringify({ error: 'Not found' });
+const decodedFrame = { kind: 0, id: '', data: null };
+
+/** Batch multiple synchronous writes into fewer TCP syscalls when supported. */
+function corkAgent(agent, fn) {
+    const sock = agent.ws._socket;
+    if (sock && typeof sock.cork === 'function') {
+        sock.cork();
+        try {
+            fn();
+        } finally {
+            sock.uncork();
+        }
+    } else {
+        fn();
+    }
+}
+
+/**
+ * Reusable per-stream protocol-3 sink descriptor & FIFO write-completion
+ * callback (allocated once per bridged WebSocket or HTTP response instead of
+ * 6 closures + debt object + template string on every single frame).
+ */
+function createSink(agent, id, key, level, progress, gone, kill) {
+    const sink = {
+        key,
+        level,
+        progress,
+        gone,
+        kill,
+        n: 0,
+        since: 0,
+        last: Infinity,
+        inOwed: false,
+        p0: 0,
+        pCount: 0,
+        pQueue: null,
+        pHead: 0,
+        onWritten(err) {
+            if (!sink.inOwed || agent.owed.get(key) !== sink) return;
+            if (err) {
+                agent.owed.delete(key);
+                sink.inOwed = false;
+                sink.n = 0;
+                sink.pCount = 0;
+                if (sink.pQueue) {
+                    sink.pQueue.length = 0;
+                    sink.pHead = 0;
+                }
+                return;
+            }
+            let written;
+            if (sink.pQueue && sink.pHead < sink.pQueue.length) {
+                written = sink.pQueue[sink.pHead++];
+                sink.pCount--;
+                if (sink.pHead === sink.pQueue.length) {
+                    sink.pQueue.length = 0;
+                    sink.pHead = 0;
+                } else if (sink.pHead >= 64 && sink.pHead * 2 >= sink.pQueue.length) {
+                    sink.pQueue.splice(0, sink.pHead);
+                    sink.pHead = 0;
+                }
+            } else {
+                written = sink.p0;
+                sink.pCount--;
+            }
+            sink.n -= written;
+            if (sink.pCount <= 0) {
+                sink.n = 0;
+                sink.pCount = 0;
+                agent.owed.delete(key);
+                sink.inOwed = false;
+            } else {
+                sink.since = Date.now();
+            }
+            agent.acks.add(id, written);
+        },
+    };
+    return sink;
+}
+
 class Agent {
     constructor(ws, tokenHash, name, proto = 1) {
         this.ws = ws;
@@ -318,6 +409,9 @@ class Agent {
         this.http = new Map();
         /** id -> {client, opened, queue} for bridged WebSockets */
         this.sockets = new Map();
+        /** Single-slot MRU cache for `this.sockets.get(id)` (hot single-socket E2E traffic) */
+        this._lastBridgeId = '';
+        this._lastBridge = null;
         /** HTTP requests from phones that are still uploading or waiting */
         this.inflight = 0;
         this.isAlive = true;
@@ -349,40 +443,70 @@ class Agent {
         this.away = null;
     }
 
+    getBridge(id) {
+        if (this._lastBridgeId === id) return this._lastBridge;
+        const bridge = this.sockets.get(id);
+        if (bridge) {
+            this._lastBridgeId = id;
+            this._lastBridge = bridge;
+        }
+        return bridge;
+    }
+
+    deleteBridge(id) {
+        if (this._lastBridgeId === id) {
+            this._lastBridgeId = '';
+            this._lastBridge = null;
+        }
+        return this.sockets.delete(id);
+    }
+
     /**
-     * Protocol 3: `n` bytes of stream `id` were handed to a phone sink.
-     * Returns the write callback that acknowledges them to the desktop once
-     * they are written out (undefined below protocol 3). A sink that writes
-     * none of what it owes for STALL_MS is cut off with `kill()`.
-     * `progress()` is the sink's bytes still on their way to the kernel (or -1
-     * once it is gone): a counter that keeps falling means the phone is taking
-     * data, so a stream is not stalled even though a single large frame has
-     * not finished writing yet.
+     * Protocol 3: `n` bytes of stream `sink` were handed to a phone sink.
+     * Returns `sink.onWritten` (allocated once per stream; undefined below
+     * protocol 3 or for 0-byte frames). A sink that writes none of what it owes
+     * for STALL_MS is cut off with `sink.kill()`.
      */
-    deliver(id, key, n, gone, progress, kill) {
-        if (!this.acks) return undefined;
-        let debt = this.owed.get(key);
-        if (!debt) {
-            // `last` starts at Infinity so the first check counts as progress.
-            debt = { n: 0, since: Date.now(), last: Infinity, gone, progress, kill };
-            this.owed.set(key, debt);
+    deliverSink(sink, n) {
+        if (!this.acks || !(n > 0)) return undefined;
+        if (!sink.inOwed) {
+            sink.n = 0;
+            sink.since = Date.now();
+            sink.last = Infinity;
+            sink.pCount = 0;
+            if (sink.pQueue) {
+                sink.pQueue.length = 0;
+                sink.pHead = 0;
+            }
+            sink.inOwed = true;
+            this.owed.set(sink.key, sink);
             if (STALL_MS && !this.stallTimer) this.stallTimer = setInterval(() => this.checkStalls(), Math.min(1000, STALL_MS / 2));
         }
-        debt.n += n;
-        return err => {
-            if (this.owed.get(key) !== debt) return;
-            if (err) return void this.owed.delete(key);
-            debt.n -= n;
-            debt.since = Date.now();
-            if (debt.n <= 0) this.owed.delete(key);
-            this.acks.add(id, n);
-        };
+        sink.n += n;
+        if (sink.pCount === 0) {
+            sink.p0 = n;
+            sink.pCount = 1;
+        } else {
+            if (!sink.pQueue) {
+                sink.pQueue = [sink.p0, n];
+                sink.pHead = 0;
+            } else if (sink.pHead === sink.pQueue.length) {
+                sink.pQueue.length = 0;
+                sink.pHead = 0;
+                sink.pQueue.push(sink.p0, n);
+            } else {
+                sink.pQueue.push(n);
+            }
+            sink.pCount++;
+        }
+        return sink.onWritten;
     }
 
     checkStalls() {
         const now = Date.now();
         for (const [key, debt] of this.owed) {
             if (debt.gone()) {
+                debt.inOwed = false;
                 this.owed.delete(key);
                 continue;
             }
@@ -398,6 +522,7 @@ class Agent {
             }
             if (now - debt.since > STALL_MS) {
                 console.log(`[relay] agent ${this.tag}: ${key} wrote nothing for ${STALL_MS / 1000}s with ${mb(debt.n)} owed; cut off`);
+                debt.inOwed = false;
                 this.owed.delete(key);
                 try {
                     debt.kill();
@@ -564,6 +689,8 @@ class Agent {
     destroy(reason = 'Desktop disconnected') {
         this.failRequests();
         clearTimeout(this.away);
+        this._lastBridgeId = '';
+        this._lastBridge = null;
         for (const [id, bridge] of this.sockets) {
             try {
                 bridge.client.close(1012, reason);
@@ -590,6 +717,7 @@ class Agent {
     failRequests() {
         this.stopFlow();
         this.stopStallWatch();
+        for (const sink of this.owed.values()) sink.inOwed = false;
         this.owed.clear();
         this.acks?.clear();
         this.sinks.clear();
@@ -731,8 +859,8 @@ const server = createServer((req, res) => {
     }
 
     if (pathname === '/') {
-        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end(`Alma relay ${VERSION} is running.\nUse this address in Alma → Settings → Remote Access → Use a self-hosted relay.\n`);
+        res.writeHead(200, TEXT_HEADERS);
+        res.end(ROOT_BODY);
         return;
     }
 
@@ -753,13 +881,15 @@ const server = createServer((req, res) => {
 
     const parsed = parseClientPath(url);
     if (!parsed) {
-        respondJson(res, 404, { error: 'Not found' });
+        res.writeHead(404, JSON_CORS_HEADERS);
+        res.end(NOT_FOUND_BODY);
         return;
     }
 
     const agent = liveAgent(sha256(parsed.code));
     if (!agent) {
-        respondJson(res, 502, { error: 'Desktop is offline or the connect code is invalid' });
+        res.writeHead(502, JSON_CORS_HEADERS);
+        res.end(OFFLINE_BODY);
         return;
     }
     // Protocol 1 carries the body base64 inside one hreq frame; past
@@ -832,18 +962,18 @@ const server = createServer((req, res) => {
             const entry = agent.http.get(id);
             if (entry && !entry.headSent) {
                 agent.http.delete(id);
-                agent.send({ t: 'hcancel', id });
+                agent.sendRaw(formatHcancel(id));
                 respondJson(res, 504, { error: 'Desktop did not respond in time' });
             }
         }, HEAD_TIMEOUT_MS);
 
-        agent.http.set(id, { res, headSent: false, timer, declared: 0, sent: 0 });
+        agent.http.set(id, { res, headSent: false, timer, declared: 0, sent: 0, sink: null });
 
         res.on('close', () => {
             if (agent.http.has(id)) {
                 agent.http.delete(id);
                 clearTimeout(timer);
-                agent.send({ t: 'hcancel', id });
+                agent.sendRaw(formatHcancel(id));
             }
         });
 
@@ -880,7 +1010,7 @@ function tunneledHeaders(req) {
 function streamRequest(agent, req, res, path) {
     const hasBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'] !== undefined;
     const id = agent.id('h');
-    const entry = { res, headSent: false, timer: null, upload: null, declared: 0, sent: 0 };
+    const entry = { res, headSent: false, timer: null, upload: null, declared: 0, sent: 0, sink: null };
     agent.http.set(id, entry);
     const live = () => agent.http.get(id) === entry;
 
@@ -894,7 +1024,7 @@ function streamRequest(agent, req, res, path) {
         agent.http.delete(id);
         clearTimeout(entry.timer);
         entry.upload?.stop();
-        agent.send({ t: 'hcancel', id });
+        agent.sendRaw(formatHcancel(id));
         if (entry.headSent) return res.destroy();
         respondJson(res, status, { error: message });
     };
@@ -904,7 +1034,7 @@ function streamRequest(agent, req, res, path) {
         agent.http.delete(id);
         clearTimeout(entry.timer);
         entry.upload?.stop();
-        agent.send({ t: 'hcancel', id });
+        agent.sendRaw(formatHcancel(id));
     });
     req.on('error', () => {});
 
@@ -935,8 +1065,14 @@ function streamRequest(agent, req, res, path) {
             dropAfterReply(req, res);
             return;
         }
-        for (let offset = 0; offset < chunk.length; offset += BODY_SLICE) {
-            agent.sendBinaryPre(BIN.HBODY, idBytes, chunk.subarray(offset, offset + BODY_SLICE));
+        if (chunk.length <= BODY_SLICE) {
+            agent.sendBinaryPre(BIN.HBODY, idBytes, chunk);
+        } else {
+            corkAgent(agent, () => {
+                for (let offset = 0; offset < chunk.length; offset += BODY_SLICE) {
+                    agent.sendBinaryPre(BIN.HBODY, idBytes, chunk.subarray(offset, offset + BODY_SLICE));
+                }
+            });
         }
         upload.spend(chunk.length);
         agent.throttle(upload);
@@ -945,7 +1081,7 @@ function streamRequest(agent, req, res, path) {
         if (upload.done) return;
         upload.stop();
         if (!live()) return;
-        agent.send({ t: 'hreqend', id });
+        agent.sendRaw(formatHreqend(id));
         if (!entry.headSent) armHeadTimer();
     });
 }
@@ -968,6 +1104,11 @@ function refuseUpgrade(socket, status) {
     socket.write(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
     socket.destroy();
 }
+
+// Disable Nagle on HTTP/SSE connections too (avoids 40 ms delayed-ACK stalls on small chunks).
+server.on('connection', socket => {
+    socket.setNoDelay?.(true);
+});
 
 server.on('upgrade', (req, socket, head) => {
     socket.setNoDelay?.(true);
@@ -995,7 +1136,76 @@ function handleAgent(ws) {
         if (!agent) ws.terminate();
     }, REGISTER_TIMEOUT_MS);
 
-    ws.on('message', async (data, isBinary) => {
+    const handleRegister = async frame => {
+        if (agent || registering) return;
+        registering = true;
+        const auth = await authorize(env, frame.key);
+        if (!auth.ok) {
+            ws.send(JSON.stringify({ t: 'error', message: auth.message }));
+            ws.close(auth.code, auth.reason);
+            return;
+        }
+        if (!isTokenHash(frame.tokenHash)) {
+            ws.send(JSON.stringify({ t: 'error', message: 'Invalid token hash' }));
+            ws.close(4002, 'Invalid token hash');
+            return;
+        }
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const existing = agents.get(frame.tokenHash);
+        if (!existing && MAX_AGENTS && agents.size >= MAX_AGENTS) {
+            ws.send(JSON.stringify({ t: 'error', message: 'This relay is full' }));
+            ws.close(1013, 'Relay is full');
+            return;
+        }
+        clearTimeout(registerTimer);
+        const proto = negotiateProtocol(frame.proto, RELAY_PROTOCOL);
+        agent = new Agent(ws, frame.tokenHash, frame.name, proto);
+        agent.resumable = Array.isArray(frame.resume);
+        // Resume: the phone sockets the desktop still holds move to the
+        // new agent socket, with what they sent meanwhile; only the rest
+        // are closed. Each phone socket's fate is its own.
+        const resumed = [];
+        if (existing) {
+            if (agent.resumable) {
+                const ids = new Set(frame.resume.map(String));
+                agent.nextId = existing.nextId;
+                for (const [id, bridge] of existing.sockets) {
+                    if (!ids.has(id) || !bridge.opened || bridge.client.readyState !== WebSocket.OPEN) continue;
+                    existing.deleteBridge(id);
+                    bridge.agent = agent;
+                    bridge.sink = null; // detach from previous agent's owed/acks maps
+                    agent.sockets.set(id, bridge);
+                    resumed.push([id, bridge]);
+                }
+            }
+            existing.destroy('Desktop reconnected');
+            try {
+                existing.ws.close(4000, 'Replaced by a newer connection');
+            } catch {}
+        }
+        agents.set(frame.tokenHash, agent);
+        ws.send(
+            JSON.stringify({
+                t: 'registered',
+                proto,
+                ...(proto >= 3 ? { window: STREAM_WINDOW } : {}),
+                ...(agent.resumable && existing ? { resumed: resumed.map(([id]) => id) } : {}),
+            })
+        );
+        if (resumed.length) {
+            corkAgent(agent, () => {
+                for (const [id, bridge] of resumed) {
+                    for (const queued of bridge.parked || []) agent.sendWs(id, queued.data, queued.isBinary, bridge.idBytes);
+                    bridge.parked = null;
+                    bridge.parkedBytes = 0;
+                }
+            });
+        }
+        console.log(`[relay] agent registered${auth.subject ? ` for ${auth.subject}` : ''}; agents=${agents.size}`);
+    };
+
+    // Synchronous message handler avoids allocating a Promise on every binary frame.
+    ws.on('message', (data, isBinary) => {
         if (isBinary && agent && agent.proto >= 2) {
             onBinaryFrame(agent, data);
             return;
@@ -1008,66 +1218,7 @@ function handleAgent(ws) {
         }
 
         if (frame.t === 'register') {
-            if (agent || registering) return;
-            registering = true;
-            const auth = await authorize(env, frame.key);
-            if (!auth.ok) {
-                ws.send(JSON.stringify({ t: 'error', message: auth.message }));
-                ws.close(auth.code, auth.reason);
-                return;
-            }
-            if (!isTokenHash(frame.tokenHash)) {
-                ws.send(JSON.stringify({ t: 'error', message: 'Invalid token hash' }));
-                ws.close(4002, 'Invalid token hash');
-                return;
-            }
-            if (ws.readyState !== WebSocket.OPEN) return;
-            const existing = agents.get(frame.tokenHash);
-            if (!existing && MAX_AGENTS && agents.size >= MAX_AGENTS) {
-                ws.send(JSON.stringify({ t: 'error', message: 'This relay is full' }));
-                ws.close(1013, 'Relay is full');
-                return;
-            }
-            clearTimeout(registerTimer);
-            const proto = negotiateProtocol(frame.proto, RELAY_PROTOCOL);
-            agent = new Agent(ws, frame.tokenHash, frame.name, proto);
-            agent.resumable = Array.isArray(frame.resume);
-            // Resume: the phone sockets the desktop still holds move to the
-            // new agent socket, with what they sent meanwhile; only the rest
-            // are closed. Each phone socket's fate is its own.
-            const resumed = [];
-            if (existing) {
-                if (agent.resumable) {
-                    const ids = new Set(frame.resume.map(String));
-                    agent.nextId = existing.nextId;
-                    for (const [id, bridge] of existing.sockets) {
-                        if (!ids.has(id) || !bridge.opened || bridge.client.readyState !== WebSocket.OPEN) continue;
-                        existing.sockets.delete(id);
-                        bridge.agent = agent;
-                        agent.sockets.set(id, bridge);
-                        resumed.push([id, bridge]);
-                    }
-                }
-                existing.destroy('Desktop reconnected');
-                try {
-                    existing.ws.close(4000, 'Replaced by a newer connection');
-                } catch {}
-            }
-            agents.set(frame.tokenHash, agent);
-            ws.send(
-                JSON.stringify({
-                    t: 'registered',
-                    proto,
-                    ...(proto >= 3 ? { window: STREAM_WINDOW } : {}),
-                    ...(agent.resumable && existing ? { resumed: resumed.map(([id]) => id) } : {}),
-                })
-            );
-            for (const [id, bridge] of resumed) {
-                for (const queued of bridge.parked || []) agent.sendWs(id, queued.data, queued.isBinary);
-                bridge.parked = null;
-                bridge.parkedBytes = 0;
-            }
-            console.log(`[relay] agent registered${auth.subject ? ` for ${auth.subject}` : ''}; agents=${agents.size}`);
+            handleRegister(frame).catch(() => {});
             return;
         }
 
@@ -1094,7 +1245,7 @@ function handleAgent(ws) {
             case 'hres': {
                 const entry = agent.http.get(frame.id);
                 if (!entry) {
-                    agent.send({ t: 'hcancel', id: frame.id });
+                    agent.sendRaw(formatHcancel(frame.id));
                     return;
                 }
                 clearTimeout(entry.timer);
@@ -1113,7 +1264,7 @@ function handleAgent(ws) {
                     entry.res.flushHeaders();
                 } catch {
                     agent.http.delete(frame.id);
-                    agent.send({ t: 'hcancel', id: frame.id });
+                    agent.sendRaw(formatHcancel(frame.id));
                     try {
                         entry.res.destroy();
                     } catch {}
@@ -1165,22 +1316,29 @@ function handleAgent(ws) {
                 break;
             }
             case 'wopened': {
-                const bridge = agent.sockets.get(frame.id);
+                const bridge = agent.getBridge(frame.id);
                 if (!bridge) {
                     agent.send({ t: 'wclose', id: frame.id, code: 1000 });
                     return;
                 }
                 bridge.opened = true;
-                for (const queued of bridge.queue) agent.sendWs(frame.id, queued.data, queued.isBinary, bridge.idBytes);
+                if (bridge.queue.length > 1) {
+                    corkAgent(agent, () => {
+                        for (const queued of bridge.queue) agent.sendWs(frame.id, queued.data, queued.isBinary, bridge.idBytes);
+                    });
+                } else if (bridge.queue.length === 1) {
+                    const queued = bridge.queue[0];
+                    agent.sendWs(frame.id, queued.data, queued.isBinary, bridge.idBytes);
+                }
                 bridge.queue = [];
                 bridge.queued = 0;
                 agent.throttle(bridge.client);
                 break;
             }
             case 'werr': {
-                const bridge = agent.sockets.get(frame.id);
+                const bridge = agent.getBridge(frame.id);
                 if (!bridge) return;
-                agent.sockets.delete(frame.id);
+                agent.deleteBridge(frame.id);
                 try {
                     bridge.client.close(1011, 'Desktop could not open the socket');
                 } catch {}
@@ -1191,9 +1349,9 @@ function handleAgent(ws) {
                 else if (typeof frame.b === 'string') sendToPhone(agent, frame.id, Buffer.from(frame.b, 'base64'), true);
                 break;
             case 'wclose': {
-                const bridge = agent.sockets.get(frame.id);
+                const bridge = agent.getBridge(frame.id);
                 if (!bridge) return;
-                agent.sockets.delete(frame.id);
+                agent.deleteBridge(frame.id);
                 try {
                     // The reason has to fit in a close frame: a longer one
                     // makes close() throw, and the phone's socket would stay
@@ -1238,15 +1396,16 @@ function handleAgent(ws) {
 }
 
 function onBinaryFrame(agent, data) {
-    const frame = decodeBinary(data);
-    if (!frame) return;
-    switch (frame.kind) {
+    if (!decodeBinaryInto(data, decodedFrame)) return;
+    const { kind, id, data: payload } = decodedFrame;
+    decodedFrame.data = null;
+    switch (kind) {
         case BIN.HCHUNK:
-            return writeResponseBody(agent, frame.id, frame.data);
+            return writeResponseBody(agent, id, payload);
         case BIN.WBIN:
-            return sendToPhone(agent, frame.id, frame.data, true);
+            return sendToPhone(agent, id, payload, true);
         case BIN.WTEXT:
-            return sendToPhone(agent, frame.id, frame.data, false);
+            return sendToPhone(agent, id, payload, false);
     }
 }
 
@@ -1255,37 +1414,57 @@ function writeResponseBody(agent, id, bytes) {
     if (!entry) return;
     entry.sent += bytes.length; // what the head promised, versus this (see hend)
     const { res } = entry;
-    const level = () => (res.destroyed ? -1 : res.writableLength);
-    const progress = () => (res.destroyed ? -1 : queuedFor(res.socket));
-    const kill = () => {
-        agent.http.delete(id);
-        agent.send({ t: 'hcancel', id });
-        res.destroy();
-    };
-    const written = agent.deliver(id, `h:${id}`, bytes.length, () => res.destroyed, progress, kill);
+    let sink = entry.sink;
+    if (!sink) {
+        sink = createSink(
+            agent,
+            id,
+            `h:${id}`,
+            () => (res.destroyed ? -1 : res.writableLength),
+            () => (res.destroyed ? -1 : queuedFor(res.socket)),
+            () => res.destroyed,
+            () => {
+                agent.http.delete(id);
+                agent.sendRaw(formatHcancel(id));
+                res.destroy();
+            }
+        );
+        entry.sink = sink;
+    }
+    const written = agent.deliverSink(sink, bytes.length);
     try {
         res.write(bytes, written);
     } catch {}
     const high = pauseHigh(agent);
     if (res.writableLength > high) {
-        agent.congested(`h:${id}`, level, kill, high, progress);
+        agent.congested(sink.key, sink.level, sink.kill, high, sink.progress);
     }
 }
 
 /** `data` is a string or bytes; a text message may arrive as UTF-8 bytes. */
 function sendToPhone(agent, id, data, isBinary) {
-    const bridge = agent.sockets.get(id);
+    const bridge = agent.getBridge(id);
     if (!bridge || bridge.client.readyState !== WebSocket.OPEN) return;
     const { client } = bridge;
-    const level = () => (client.readyState === WebSocket.OPEN ? client.bufferedAmount : -1);
-    const progress = () => (client.readyState === WebSocket.OPEN ? queuedFor(client._socket) : -1);
-    const kill = () => client.terminate(); // its close handler tells the desktop
+    let sink = bridge.sink;
+    if (!sink) {
+        sink = createSink(
+            agent,
+            id,
+            `w:${id}`,
+            () => (client.readyState === WebSocket.OPEN ? client.bufferedAmount : -1),
+            () => (client.readyState === WebSocket.OPEN ? queuedFor(client._socket) : -1),
+            () => client.readyState !== WebSocket.OPEN,
+            () => client.terminate()
+        );
+        bridge.sink = sink;
+    }
     const size = typeof data === 'string' ? Buffer.byteLength(data) : data.length;
-    const sent = agent.deliver(id, `w:${id}`, size, () => client.readyState !== WebSocket.OPEN, progress, kill);
-    client.send(data, { binary: isBinary }, sent);
+    const sent = agent.deliverSink(sink, size);
+    client.send(data, isBinary ? SEND_BIN : SEND_TXT, sent);
     const high = pauseHigh(agent);
     if (client.bufferedAmount > high) {
-        agent.congested(`w:${id}`, level, kill, high, progress);
+        agent.congested(sink.key, sink.level, sink.kill, high, sink.progress);
     }
 }
 
@@ -1293,8 +1472,10 @@ function handleClientSocket(clientWs, firstAgent, path) {
     const id = firstAgent.id('w');
     const idBytes = encodeId(id);
     // `bridge.agent` changes when the desktop resumes on a new agent socket.
-    const bridge = { client: clientWs, agent: firstAgent, idBytes, opened: false, queue: [], queued: 0, parked: null, parkedBytes: 0 };
+    const bridge = { client: clientWs, agent: firstAgent, idBytes, sink: null, opened: false, queue: [], queued: 0, parked: null, parkedBytes: 0 };
     firstAgent.sockets.set(id, bridge);
+    firstAgent._lastBridgeId = id;
+    firstAgent._lastBridge = bridge;
     firstAgent.send({ t: 'wopen', id, path });
 
     clientWs.on('message', (data, isBinary) => {
@@ -1332,8 +1513,7 @@ function handleClientSocket(clientWs, firstAgent, path) {
 
     clientWs.on('close', (code, reason) => {
         const { agent } = bridge;
-        if (agent.sockets.has(id)) {
-            agent.sockets.delete(id);
+        if (agent.deleteBridge(id)) {
             agent.send({ t: 'wclose', id, code: sanitizeCloseCode(code), reason: reason?.toString() });
         }
     });

@@ -89,7 +89,8 @@ npx github:yetone/alma-relay
 | `MAX_AGENTS` | Node 版：同时在线的桌面端上限（默认 10000）。 |
 | `MAX_REQUESTS_PER_AGENT` / `MAX_SOCKETS_PER_AGENT` | 每台桌面端的并发 HTTP 请求 / 已桥接的 WebSocket 上限（默认各 256）。两个版本都会执行这两个上限，超出时返回 `503`。 |
 | `MAX_CONNECTIONS` | Node 版：进程的 TCP 连接上限（默认不限）。 |
-| `FLOW_STREAM_WINDOW_KB` | 协议 3 的桌面端：每条流最多领先 relay 多少 KB（默认 `1024`）。高延迟链路可调大（如 `16384`），ack 立即发送阈值会自动按窗口扩展至最高 `512 KiB`。见[协议 3](docs/PROTOCOL.md#protocol-3)。 |
+| `FLOW_STREAM_WINDOW_KB` | 协议 3 的桌面端：每条流最多领先 relay 多少 KB（默认 `1024`）。高延迟链路可调大（如 `16384`），ack 立即发送阈值会自动按窗口扩展至最高 `512 KiB`，Cloudflare 响应队列水位同步扩展至最高 `1 MiB`。见[协议 3](docs/PROTOCOL.md#protocol-3)。 |
+| `FLOW_BODY_WINDOW_KB` | 协议 2/3 流式请求体上传：relay 最多领先桌面端 `hack` 发送多少 KB（默认 `4096`，最小 `256`）。高延迟链路可调大（如 `16384`）以提升上传带宽延迟积上限。 |
 | `FLOW_HIGH_WATER_MB` / `FLOW_LOW_WATER_MB` | Node 版：某个手机端积压到这么多 MB 时暂停读取对应桌面端，降到低水位以下再恢复。默认 8 / 1。对协议 3 的桌面端只是兜底。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |
 | `RESUME_GRACE_S` | 桌面端连接断开后，手机端连接等它[续接](docs/PROTOCOL.md#resume)多少秒。默认 30。 |
 | `STALL_TIMEOUT_S` | 手机端这么多秒读不走任何数据就断开（Node 版）；协议 2 的桌面端这么多秒不接收上传数据也会被断开（两个版本都有）。默认 60。见[流控](docs/PROTOCOL.md#flow-control-node-edition)。 |

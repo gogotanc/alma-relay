@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.8.0';
+export const VERSION = '1.9.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -39,8 +39,16 @@ export const BIN = Object.freeze({
 
 /** Request body bytes the relay may send ahead of the desktop's `hack`s. */
 export const BODY_WINDOW = 4 * 1024 * 1024;
+/** Smallest request body window a relay may configure. */
+export const MIN_BODY_WINDOW = 256 * 1024;
 /** Largest request body slice the relay puts in one frame. */
 export const BODY_SLICE = 256 * 1024;
+
+/** Configured request-body credit window in bytes (`kb` from `FLOW_BODY_WINDOW_KB`, or 4 MiB default). */
+export function bodyWindow(kb) {
+    const n = Math.floor(Number(kb) * 1024);
+    return Number.isFinite(n) && n > 0 ? Math.max(MIN_BODY_WINDOW, n) : BODY_WINDOW;
+}
 
 /** Protocol 3: bytes of one stream the desktop may send ahead of the relay's `ack`s. */
 export const STREAM_WINDOW = 1024 * 1024;
@@ -74,6 +82,18 @@ export function formatAck(id, n) {
     return SIMPLE_ID.test(s) ? `{"t":"ack","id":"${s}","n":${n}}` : JSON.stringify({ t: 'ack', id: s, n });
 }
 
+/** Fast serializer for `{t:"hcancel",id}` without temporary object or JSON.stringify. */
+export function formatHcancel(id) {
+    const s = String(id);
+    return SIMPLE_ID.test(s) ? `{"t":"hcancel","id":"${s}"}` : JSON.stringify({ t: 'hcancel', id: s });
+}
+
+/** Fast serializer for `{t:"hreqend",id}` without temporary object or JSON.stringify. */
+export function formatHreqend(id) {
+    const s = String(id);
+    return SIMPLE_ID.test(s) ? `{"t":"hreqend","id":"${s}"}` : JSON.stringify({ t: 'hreqend', id: s });
+}
+
 /**
  * Protocol 3 acknowledgements, coalesced per stream: `send(id, n)` goes out
  * once a stream has `eager` bytes owed, or `delayMs` after the first.
@@ -84,6 +104,7 @@ export class AckBatcher {
         this.eager = eager > 0 ? eager : ACK_EAGER;
         this.delayMs = delayMs >= 0 ? delayMs : ACK_DELAY_MS;
         this.owed = new Map();
+        this._alt = new Map();
         this.timer = null;
     }
 
@@ -92,6 +113,10 @@ export class AckBatcher {
         const total = (this.owed.get(id) || 0) + n;
         if (total >= this.eager) {
             this.owed.delete(id);
+            if (this.owed.size === 0 && this.timer !== null) {
+                clearTimeout(this.timer);
+                this.timer = null;
+            }
             this.send(id, total);
             return;
         }
@@ -100,16 +125,34 @@ export class AckBatcher {
     }
 
     flush() {
-        clearTimeout(this.timer);
-        this.timer = null;
-        const owed = [...this.owed];
-        this.owed.clear();
-        for (const [id, n] of owed) this.send(id, n);
+        if (this.timer !== null) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        const size = this.owed.size;
+        if (size === 0) return;
+        if (size === 1) {
+            const first = this.owed.entries().next().value;
+            this.owed.clear();
+            this.send(first[0], first[1]);
+            return;
+        }
+        // Swap with a reusable Map so snapshot + re-entrant add()/clear() stay zero-array-alloc.
+        const batch = this.owed;
+        this.owed = this._alt;
+        this._alt = batch;
+        try {
+            for (const [id, n] of batch) this.send(id, n);
+        } finally {
+            batch.clear();
+        }
     }
 
     clear() {
-        clearTimeout(this.timer);
-        this.timer = null;
+        if (this.timer !== null) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
         this.owed.clear();
     }
 }
@@ -152,6 +195,26 @@ export function encodeBinaryPre(kind, idBytes, payload) {
     return out;
 }
 
+/**
+ * Single-allocation binary frame encoder for coalesced chunk arrays (`parts`
+ * whose byte lengths sum to `totalBytes`): writes header + id + every chunk
+ * directly into one buffer, halving memory traffic vs concat + encodeBinaryPre.
+ */
+export function encodeBinaryParts(kind, idBytes, parts, totalBytes) {
+    const idLen = idBytes.byteLength;
+    const out = allocFrame(2 + idLen + totalBytes);
+    out[0] = kind;
+    out[1] = idLen;
+    out.set(idBytes, 2);
+    let at = 2 + idLen;
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        out.set(part, at);
+        at += part.byteLength;
+    }
+    return out;
+}
+
 /** `[kind:u8][idLength:u8][id:utf8][payload]` */
 export function encodeBinary(kind, id, payload) {
     const idStr = String(id);
@@ -178,30 +241,40 @@ export function encodeBinary(kind, id, payload) {
     return encodeBinaryPre(kind, encodeId(idStr), bytes);
 }
 
-// Single-slot last-stream-id cache: E2E mode multiplexes every request over one
-// persistent `/__alma_e2e__` socket, so ~99.9% of consecutive frames share the
-// exact same stream id bytes — hitting this cache avoids any string allocation.
-const lastDecodedIdBytes = new Uint8Array(256);
-let lastDecodedIdLen = -1;
-let lastDecodedIdStr = '';
+// 4-slot MRU associative stream-id cache: slot 0 handles single-socket E2E
+// traffic with zero overhead, while slots 1-3 avoid 100% cache thrashing when
+// 2-4 phones or concurrent HTTP/SSE streams interleave frames.
+const ID_CACHE_SLOTS = 4;
+const idCacheBufs = Array.from({ length: ID_CACHE_SLOTS }, () => new Uint8Array(256));
+const idCacheLens = new Int16Array(ID_CACHE_SLOTS).fill(-1);
+const idCacheStrs = new Array(ID_CACHE_SLOTS).fill('');
 
-/** -> {kind, id, data} (data is a view into `bytes`), or null if malformed. */
-export function decodeBinary(bytes) {
-    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (view.length < 2) return null;
-    const idLen = view[1];
-    const dataOff = 2 + idLen;
-    if (view.length < dataOff) return null;
-    if (idLen === lastDecodedIdLen) {
+function decodeStreamId(view, idLen) {
+    for (let s = 0; s < ID_CACHE_SLOTS; s++) {
+        if (idCacheLens[s] !== idLen) continue;
+        const buf = idCacheBufs[s];
         let same = true;
         for (let i = 0; i < idLen; i++) {
-            if (view[2 + i] !== lastDecodedIdBytes[i]) {
+            if (view[2 + i] !== buf[i]) {
                 same = false;
                 break;
             }
         }
-        if (same) return { kind: view[0], id: lastDecodedIdStr, data: view.subarray(dataOff) };
+        if (same) {
+            const hit = idCacheStrs[s];
+            if (s > 0) {
+                // Promote to MRU slot 0 via pointer swap (zero byte copy).
+                idCacheBufs[s] = idCacheBufs[0];
+                idCacheBufs[0] = buf;
+                idCacheLens[s] = idCacheLens[0];
+                idCacheLens[0] = idLen;
+                idCacheStrs[s] = idCacheStrs[0];
+                idCacheStrs[0] = hit;
+            }
+            return hit;
+        }
     }
+    const dataOff = 2 + idLen;
     let id = '';
     let ascii = true;
     for (let i = 2; i < dataOff; i++) {
@@ -213,10 +286,45 @@ export function decodeBinary(bytes) {
         id += String.fromCharCode(c);
     }
     if (!ascii) id = textDecoder.decode(view.subarray(2, dataOff));
-    for (let i = 0; i < idLen; i++) lastDecodedIdBytes[i] = view[2 + i];
-    lastDecodedIdLen = idLen;
-    lastDecodedIdStr = id;
-    return { kind: view[0], id, data: view.subarray(dataOff) };
+    // Evict LRU tail (slot 3) and shift slot pointers right into MRU slot 0.
+    const slotBuf = idCacheBufs[ID_CACHE_SLOTS - 1];
+    for (let s = ID_CACHE_SLOTS - 1; s > 0; s--) {
+        idCacheBufs[s] = idCacheBufs[s - 1];
+        idCacheLens[s] = idCacheLens[s - 1];
+        idCacheStrs[s] = idCacheStrs[s - 1];
+    }
+    for (let i = 0; i < idLen; i++) slotBuf[i] = view[2 + i];
+    idCacheBufs[0] = slotBuf;
+    idCacheLens[0] = idLen;
+    idCacheStrs[0] = id;
+    return id;
+}
+
+/**
+ * Decode a binary frame into caller-supplied `out` (`{kind, id, data}`) without
+ * allocating a wrapper object. Returns `true` on success, `false` if malformed.
+ * Callers should clear `out.data = null` once dispatched so payloads are not retained.
+ */
+export function decodeBinaryInto(bytes, out) {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (view.length < 2) return false;
+    const idLen = view[1];
+    const dataOff = 2 + idLen;
+    if (view.length < dataOff) return false;
+    out.kind = view[0];
+    out.id = decodeStreamId(view, idLen);
+    out.data = view.subarray(dataOff);
+    return true;
+}
+
+/** -> {kind, id, data} (data is a view into `bytes`), or null if malformed. */
+export function decodeBinary(bytes) {
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (view.length < 2) return null;
+    const idLen = view[1];
+    const dataOff = 2 + idLen;
+    if (view.length < dataOff) return null;
+    return { kind: view[0], id: decodeStreamId(view, idLen), data: view.subarray(dataOff) };
 }
 
 /** Macro-regions used when Cloudflare `LOCATION_HINT=auto` places each desktop near its edge. */

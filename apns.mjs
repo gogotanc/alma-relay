@@ -235,6 +235,10 @@ export async function sendWithFetch(signer, topic, notifications, fetchImpl = fe
                     headers: apnsRequestHeaders(auth, topic, n),
                     body,
                 });
+                if (res.status === 200) {
+                    res.body?.cancel?.().catch(() => {});
+                    return { status: 200 };
+                }
                 return resultFromResponse(res.status, await res.text());
             };
             let auth = authOverride ?? (await signer.token());

@@ -15,13 +15,12 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { SharedApnsToken, apnsSignerFromEnv, apnsTopic, sendWithFetch } from '../apns.mjs';
-import { fcmSenderFromEnv, deliverPush } from '../fcm.mjs';
+import { SharedFcmSender, fcmSenderFromEnv, deliverPush } from '../fcm.mjs';
 import {
     AUTO_LOCATION_HINTS,
     BIN,
     AckBatcher,
     BODY_SLICE,
-    BODY_WINDOW,
     PROTOCOL,
     VERSION,
     ackEagerForWindow,
@@ -29,12 +28,16 @@ import {
     b64decode,
     b64encode,
     bearerOf,
+    bodyWindow,
     closeReason,
-    decodeBinary,
+    decodeBinaryInto,
     encodeBinary,
+    encodeBinaryParts,
     encodeBinaryPre,
     encodeId,
     formatAck,
+    formatHcancel,
+    formatHreqend,
     isTokenHash,
     negotiateProtocol,
     parseClientPath,
@@ -81,71 +84,83 @@ const COALESCE_MS = 10;
 const resumeGraceMs = env => limit(env.RESUME_GRACE_S, 30) * 1000;
 const PARK_QUEUE_MAX = 1 * MB;
 const TIMEOUT = Symbol('timeout');
-/**
- * The next result of `read`, or TIMEOUT after COALESCE_MS. The window's
- * timer is cleared whichever side wins: pumpBody races every coalesced read
- * against this, and a buffered body answers `read` in microtasks, so one
- * uncleared 10 ms timer per iteration would exhaust workerd's 10 000 active
- * timers mid-upload — the pump throws, the phone gets a spurious 400, and
- * the connection dies reading a body after the response was sent.
- */
-const readWithin = async read => {
-    let handle;
-    const windowed = new Promise(resolve => {
-        handle = setTimeout(() => resolve(TIMEOUT), COALESCE_MS);
-    });
-    try {
-        return await Promise.race([read, windowed]);
-    } finally {
-        clearTimeout(handle);
-    }
-};
+const READ_ERR = Symbol('read_err');
 
-function concatBytes(parts, length) {
-    const out = new Uint8Array(length);
-    let at = 0;
-    for (const part of parts) {
-        out.set(part, at);
-        at += part.byteLength;
-    }
-    return out;
-}
+const JSON_HEADERS = Object.freeze({ 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+const TEXT_HEADERS = Object.freeze({ 'content-type': 'text/plain; charset=utf-8' });
+const ROOT_BODY = `Alma relay ${VERSION} is running.\nUse this address in Alma → Settings → Remote Access → Use a self-hosted relay.\n`;
+const healthCache = new Map(); // `${hint}|${region}|${proto}` -> pre-serialized JSON string
 
-const json = (status, obj) =>
-    new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } });
+const json = (status, obj) => new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 
 // Marks the "no desktop in this tunnel" answer, so the worker can tell it
 // from a 502 the desktop itself sent (see legacy tunnels below).
 const OFFLINE_HEADER = 'x-alma-tunnel-offline';
-const offline = () => {
-    const res = json(502, { error: 'Desktop is offline or the connect code is invalid' });
-    res.headers.set(OFFLINE_HEADER, '1');
-    return res;
-};
+const OFFLINE_BODY = JSON.stringify({ error: 'Desktop is offline or the connect code is invalid' });
+const OFFLINE_HEADERS = Object.freeze({
+    'content-type': 'application/json',
+    'access-control-allow-origin': '*',
+    [OFFLINE_HEADER]: '1',
+});
+const offline = () => new Response(OFFLINE_BODY, { status: 502, headers: OFFLINE_HEADERS });
+
+const INTERNAL_ORIGIN = 'https://tunnel';
+function pathAndQuery(rawUrl) {
+    if (rawUrl.startsWith('https://tunnel/')) return rawUrl.slice(INTERNAL_ORIGIN.length);
+    const u = new URL(rawUrl);
+    return u.pathname + u.search;
+}
+
+function splitUrl(rawUrl) {
+    const schemeEnd = rawUrl.indexOf('://');
+    if (schemeEnd === -1) {
+        const u = new URL(rawUrl);
+        return { origin: u.origin, pathname: u.pathname, search: u.search };
+    }
+    const pathStart = rawUrl.indexOf('/', schemeEnd + 3);
+    if (pathStart === -1) {
+        const q = rawUrl.indexOf('?', schemeEnd + 3);
+        if (q === -1) return { origin: rawUrl, pathname: '/', search: '' };
+        return { origin: rawUrl.slice(0, q), pathname: '/', search: rawUrl.slice(q) };
+    }
+    const origin = rawUrl.slice(0, pathStart);
+    const q = rawUrl.indexOf('?', pathStart);
+    if (q === -1) return { origin, pathname: rawUrl.slice(pathStart), search: '' };
+    return { origin, pathname: rawUrl.slice(pathStart, q), search: rawUrl.slice(q) };
+}
+
+// Reusable scratch struct for synchronous binary frame decoding (data cleared after dispatch).
+const decodedFrame = { kind: 0, id: '', data: null };
 
 export default {
-    async fetch(request, env) {
-        const url = new URL(request.url);
+    async fetch(request, env, ctx) {
+        const { origin, pathname, search } = splitUrl(request.url);
 
-        if (url.pathname === '/healthz') {
+        if (pathname === '/healthz') {
             const hint = locationHint(env);
-            return json(200, {
-                ok: true,
-                edition: 'cloudflare',
-                version: VERSION,
-                protocol: relayProtocol(env),
-                locationHint: hint || null,
-                ...(hint === 'auto' ? { region: selectLocationHint(request.cf, defaultLocationHint(env)) } : {}),
-            });
+            const proto = relayProtocol(env);
+            const region = hint === 'auto' ? selectLocationHint(request.cf, defaultLocationHint(env)) : '';
+            const key = `${hint}|${region}|${proto}`;
+            let body = healthCache.get(key);
+            if (!body) {
+                body = JSON.stringify({
+                    ok: true,
+                    edition: 'cloudflare',
+                    version: VERSION,
+                    protocol: proto,
+                    locationHint: hint || null,
+                    ...(region ? { region } : {}),
+                });
+                if (healthCache.size < 64) healthCache.set(key, body);
+            }
+            return new Response(body, { status: 200, headers: JSON_HEADERS });
         }
 
-        if (url.pathname === '/') {
-            return new Response(`Alma relay ${VERSION} is running.\nUse this address in Alma → Settings → Remote Access → Use a self-hosted relay.\n`, {
-                headers: { 'content-type': 'text/plain; charset=utf-8' },
-            });
+        if (pathname === '/') {
+            return new Response(ROOT_BODY, { headers: TEXT_HEADERS });
         }
 
-        if (url.pathname === '/turn') {
+        if (pathname === '/turn') {
             if (request.method !== 'POST' && request.method !== 'GET') return json(405, { error: 'Method not allowed' });
             const bearer = bearerOf(request.headers.get('authorization'));
             const auth = await authorize(env, bearer);
@@ -162,10 +177,11 @@ export default {
             return json(200, creds);
         }
 
-        if (url.pathname === '/agent') {
+        if (pathname === '/agent') {
             if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
                 return json(426, { error: 'WebSocket upgrade required' });
             }
+            const url = new URL(request.url);
             const th = url.searchParams.get('th') || request.headers.get('x-alma-token-hash') || '';
             if (!isTokenHash(th)) {
                 return json(400, { error: 'Missing or invalid token hash (th)' });
@@ -176,14 +192,14 @@ export default {
             return tunnelWithHint(env, th, hint).fetch(fwd);
         }
 
-        const parsed = parseClientPath(url.pathname);
+        const parsed = parseClientPath(pathname);
         if (!parsed) return json(404, { error: 'Not found' });
 
         const th = await sha256hex(parsed.code);
-        const target = `https://tunnel${parsed.rest}${url.search}`;
+        const target = `https://tunnel${parsed.rest}${search}`;
 
         if (isAutoLocation(env)) {
-            return routeAutoClient(env, request, th, target);
+            return routeAutoClient(env, ctx, origin, request, th, target);
         }
 
         const hint = locationHint(env);
@@ -255,8 +271,13 @@ function tunnelWithHint(env, th, hint) {
 }
 
 const ROUTE_CACHE_MAX = 4096;
-const ROUTE_CACHE_TTL_MS = 120_000;
-const routeCache = new Map(); // th -> { hint, at }
+const ROUTE_CACHE_TTL_S = 120;
+const ROUTE_CACHE_TTL_MS = ROUTE_CACHE_TTL_S * 1000;
+const routeCache = new Map(); // L1 isolate cache: th -> { hint, at }
+// Keyed under the incoming request's origin so Cloudflare's production Cache API
+// scopes entries to the active custom-domain zone (synthetic .internal hosts can
+// be dropped by edge caches.default). The Worker never serves this path directly.
+const routeCacheKey = (origin, th) => `${origin}/__alma_route_cache/v1/${th}`;
 
 function routeCacheGet(th) {
     const hit = routeCache.get(th);
@@ -276,9 +297,61 @@ function routeCacheSet(th, hint) {
     routeCache.set(th, { hint, at: Date.now() });
 }
 
+/**
+ * Two-tier route lookup keyed strictly on SHA-256 token hash `th` (never the
+ * plaintext connect code): L1 isolate Map, then L2 PoP-shared `caches.default`
+ * so cold isolates in the same Cloudflare data center skip cross-region probes.
+ */
+async function routeCacheLookup(origin, th) {
+    const l1 = routeCacheGet(th);
+    if (l1 !== null) return l1;
+    const edgeCache = globalThis.caches?.default;
+    if (!edgeCache) return null;
+    try {
+        const hit = await edgeCache.match(routeCacheKey(origin, th));
+        if (!hit) return null;
+        const raw = (await hit.text()).trim();
+        if (raw === '' || validAutoHint(raw)) {
+            routeCacheSet(th, raw);
+            return raw;
+        }
+    } catch {
+        /* ignore cache runtime failures */
+    }
+    return null;
+}
+
+function routeCacheStore(ctx, origin, th, hint) {
+    routeCacheSet(th, hint);
+    const edgeCache = globalThis.caches?.default;
+    if (!edgeCache) return;
+    try {
+        const res = new Response(hint, { headers: { 'cache-control': `public, max-age=${ROUTE_CACHE_TTL_S}` } });
+        const p = edgeCache.put(routeCacheKey(origin, th), res).catch(() => {});
+        ctx?.waitUntil?.(p);
+    } catch {
+        /* ignore */
+    }
+}
+
+function routeCacheEvict(ctx, origin, th) {
+    routeCache.delete(th);
+    const edgeCache = globalThis.caches?.default;
+    if (!edgeCache) return;
+    try {
+        const p = edgeCache.delete(routeCacheKey(origin, th)).catch(() => {});
+        ctx?.waitUntil?.(p);
+    } catch {
+        /* ignore */
+    }
+}
+
 async function probeHintOnline(env, th, hint) {
     const res = await tunnelWithHint(env, th, hint).fetch(new Request('https://tunnel/', { headers: { 'x-alma-tunnel-role': 'probe' } }));
-    if (res.headers.has(OFFLINE_HEADER)) throw new Error('offline');
+    res.body?.cancel?.().catch(() => {});
+    if (res.headers.has(OFFLINE_HEADER)) {
+        throw new Error('offline');
+    }
     return hint;
 }
 
@@ -292,8 +365,29 @@ async function firstOnlineHint(env, th, hints) {
     }
 }
 
-async function routeAutoClient(env, request, th, target) {
-    const cached = routeCacheGet(th);
+/** Races safe read-only GET/HEAD requests across fallback regions in 1 RTT instead of probe + fetch (2 RTTs). */
+async function firstOnlineResponse(env, th, hints, target, init) {
+    if (hints.length === 0) return null;
+    let won = false;
+    try {
+        return await Promise.any(
+            hints.map(async hint => {
+                const res = await tunnelWithHint(env, th, hint).fetch(clientRequest(target, init));
+                if (won || res.headers.has(OFFLINE_HEADER)) {
+                    res.body?.cancel?.().catch(() => {});
+                    throw new Error(won ? 'lost' : 'offline');
+                }
+                won = true;
+                return { hint, res };
+            })
+        );
+    } catch {
+        return null;
+    }
+}
+
+async function routeAutoClient(env, ctx, origin, request, th, target) {
+    const cached = await routeCacheLookup(origin, th);
     const local = selectLocationHint(request.cf, defaultLocationHint(env));
     const primary = cached !== null ? cached : local;
     const fallbacks = [];
@@ -308,14 +402,15 @@ async function routeAutoClient(env, request, th, target) {
         const primaryProbe = await tunnelWithHint(env, th, primary).fetch(
             new Request('https://tunnel/', { headers: { 'x-alma-tunnel-role': 'probe' } })
         );
+        primaryProbe.body?.cancel?.().catch(() => {});
         if (!primaryProbe.headers.has(OFFLINE_HEADER)) {
-            routeCacheSet(th, primary);
+            if (cached !== primary) routeCacheStore(ctx, origin, th, primary);
             return tunnelWithHint(env, th, primary).fetch(clientRequest(target, request));
         }
-        routeCache.delete(th);
+        routeCacheEvict(ctx, origin, th);
         const winner = await firstOnlineHint(env, th, fallbacks);
         if (winner === null) return offline();
-        routeCacheSet(th, winner);
+        routeCacheStore(ctx, origin, th, winner);
         return tunnelWithHint(env, th, winner).fetch(clientRequest(target, request));
     }
 
@@ -327,26 +422,35 @@ async function routeAutoClient(env, request, th, target) {
     }
     const response = await tunnelWithHint(env, th, primary).fetch(clientRequest(target, init));
     if (!response.headers.has(OFFLINE_HEADER)) {
-        routeCacheSet(th, primary);
+        if (cached !== primary) routeCacheStore(ctx, origin, th, primary);
         return response;
     }
-    routeCache.delete(th);
+    routeCacheEvict(ctx, origin, th);
+    const isUpgrade = (request.headers.get('upgrade') || '').toLowerCase() === 'websocket';
+    if (!isUpgrade && (request.method === 'GET' || request.method === 'HEAD')) {
+        const hit = await firstOnlineResponse(env, th, fallbacks, target, init);
+        if (!hit) return response;
+        response.body?.cancel?.().catch(() => {});
+        routeCacheStore(ctx, origin, th, hit.hint);
+        return hit.res;
+    }
     const winner = await firstOnlineHint(env, th, fallbacks);
     if (winner === null) return response;
-    routeCacheSet(th, winner);
+    response.body?.cancel?.().catch(() => {});
+    routeCacheStore(ctx, origin, th, winner);
     return tunnelWithHint(env, th, winner).fetch(clientRequest(target, init));
 }
 
-// One APNs provider token for the whole deployment. Apple rejects a key
-// whose token changes more often than every 20 min (TooManyProviderTokenUpdates),
-// and a token cached on each TunnelDO was minted again by every tunnel and
-// after every hibernation wake-up. The token lives in one Durable Object
-// (named below, never a tunnel hash), persisted there so an eviction keeps it;
-// each isolate caches it until TOKEN_TTL_MS. Should that object be
-// unreachable, the isolate signs its own rather than drop the notification.
+// One APNs provider token (and one FCM OAuth access token) for the whole
+// deployment. Apple rejects a key whose token changes more often than every
+// 20 min (TooManyProviderTokenUpdates), and sharing FCM's 1-hour OAuth token
+// skips RSA-2048 signing + Google OAuth HTTPS round-trips in cold isolates.
+// Both live in one Durable Object (named below, never a tunnel hash), persisted
+// there so an eviction keeps them; each isolate caches them in memory. Should
+// that object be unreachable, the isolate mints its own locally.
 const APNS_TOKEN_OBJECT = 'apns:provider-token';
 let apnsShared = null; // per isolate: {key, keyId, source}
-let fcmShared = null; // per isolate: {raw, sender} — avoids re-importing RSA key & minting OAuth tokens per DO
+let fcmShared = null; // per isolate: {raw, projectId, source}
 
 function apnsTokenObject(env) {
     const raw = locationHint(env);
@@ -355,12 +459,27 @@ function apnsTokenObject(env) {
     return hint ? env.TUNNEL.get(id, { locationHint: hint }) : env.TUNNEL.get(id);
 }
 
-function sharedFcmSender(env) {
+/** The deployment's shared FCM sender, or null without FCM_SERVICE_ACCOUNT. */
+export function sharedFcmSender(env, tokenObject = apnsTokenObject) {
     if (!env.FCM_SERVICE_ACCOUNT) return null;
-    if (fcmShared?.raw === env.FCM_SERVICE_ACCOUNT) return fcmShared.sender;
-    const sender = fcmSenderFromEnv(env);
-    fcmShared = { raw: env.FCM_SERVICE_ACCOUNT, sender };
-    return sender;
+    const projectOverride = env.FCM_PROJECT_ID || '';
+    if (fcmShared?.raw === env.FCM_SERVICE_ACCOUNT && fcmShared?.projectId === projectOverride) return fcmShared.source;
+    const local = fcmSenderFromEnv(env);
+    const source = new SharedFcmSender({
+        projectId: local.projectId,
+        fetchToken: async rejected => {
+            try {
+                const got = await tokenObject(env).fcmAccessToken(rejected);
+                if (got) return got;
+            } catch (err) {
+                console.warn('[relay] shared FCM token unavailable, exchanging locally:', err instanceof Error ? err.message : err);
+            }
+            if (rejected) await local.refresh(rejected);
+            return local.current();
+        },
+    });
+    fcmShared = { raw: env.FCM_SERVICE_ACCOUNT, projectId: projectOverride, source };
+    return source;
 }
 
 /** The deployment's shared APNs token source, or null without an APNs key. Throws on a malformed key. */
@@ -399,12 +518,15 @@ export class TunnelDO extends DurableObject {
         // Per-wake in-memory socket caches (lazily hydrated from ctx.getWebSockets on first access
         // after hibernation) so hot-path frames avoid repeated getWebSockets + deserializeAttachment FFI.
         this._agent = undefined; // undefined = unhydrated, null = none, else { ws, proto, resume, account, registeredAt }
-        this._clients = null; // null = unhydrated, else Map<id, { ws, id, agentClosed }>
-        this._clientByWs = new WeakMap(); // ws -> { ws, id, agentClosed }
+        this._clients = null; // null = unhydrated, else Map<id, { ws, id, idBytes, agentClosed }>
+        this._clientByWs = new WeakMap(); // ws -> { ws, id, idBytes, agentClosed }
+        this._lastClient = null; // single-slot MRU client lookup cache for hot single-socket E2E traffic
+        this._alarmSet = false;
         // Protocol 3: response body / WebSocket bytes acknowledged per stream.
         // Eager threshold scales with FLOW_STREAM_WINDOW_KB (up to 512 KiB) to cut control frames.
-        const win = streamWindow(env.FLOW_STREAM_WINDOW_KB);
-        this.acks = new AckBatcher((id, n) => this.sendRawToAgent(formatAck(id, n)), { eager: ackEagerForWindow(win) });
+        this.streamWin = streamWindow(env.FLOW_STREAM_WINDOW_KB);
+        this.bodyWin = bodyWindow(env.FLOW_BODY_WINDOW_KB);
+        this.acks = new AckBatcher((id, n) => this.sendRawToAgent(formatAck(id, n)), { eager: ackEagerForWindow(this.streamWin) });
         // APNs token source (apnsTokens above); null when the deployment has
         // no APNS_KEY secret — the agent is then told `unsupported` and the
         // desktop stops trying.
@@ -415,6 +537,8 @@ export class TunnelDO extends DurableObject {
         // FCM sender (see ../../fcm.mjs) from the FCM_SERVICE_ACCOUNT secret;
         // null without one. Android notifications then come back FcmUnsupported.
         this.fcm = undefined;
+        // Local FCM OAuth signer on APNS_TOKEN_OBJECT only (fcmAccessToken).
+        this.fcmLocal = undefined;
     }
 
     /**
@@ -483,6 +607,41 @@ export class TunnelDO extends DurableObject {
         const { token, at } = signer.cached;
         if (token !== before) await this.ctx.storage.put('apnsToken', { token, at, keyId: signer.keyId });
         return { token, at };
+    }
+
+    /**
+     * RPC, on the object named APNS_TOKEN_OBJECT: the deployment's shared FCM
+     * OAuth access token as `{token, expiresAt}`, persisted across isolate evictions.
+     */
+    async fcmAccessToken(rejected = null) {
+        if (this.fcmLocal === undefined) this.fcmLocal = fcmSenderFromEnv(this.env);
+        const sender = this.fcmLocal;
+        if (!sender) return null;
+        if (!sender.cached) {
+            const saved = await this.ctx.storage.get('fcmToken');
+            if (
+                saved &&
+                saved.clientEmail === sender.clientEmail &&
+                saved.projectId === sender.projectId &&
+                typeof saved.token === 'string' &&
+                typeof saved.expiresAt === 'number'
+            ) {
+                sender.cached = { token: saved.token, expiresAt: saved.expiresAt };
+            }
+        }
+        const before = sender.cached?.token;
+        if (rejected) await sender.refresh(rejected);
+        else await sender.current();
+        const { token, expiresAt } = sender.cached;
+        if (token !== before) {
+            await this.ctx.storage.put('fcmToken', {
+                token,
+                expiresAt,
+                clientEmail: sender.clientEmail,
+                projectId: sender.projectId,
+            });
+        }
+        return { token, expiresAt };
     }
 
     // Agent asked us to notify its phone(s). The desktop never sees the APNs
@@ -602,6 +761,17 @@ export class TunnelDO extends DurableObject {
         }
     }
 
+    /** Single-copy binary frame from coalesced chunk parts (eliminates concatBytes + encode copy). */
+    sendBinaryPartsToAgent(kind, idBytes, parts, totalBytes, agent = this.agentInfo()) {
+        if (!agent) return false;
+        try {
+            agent.ws.send(encodeBinaryParts(kind, idBytes, parts, totalBytes));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     /** A phone WebSocket message (string or ArrayBuffer), in the form the agent speaks. */
     sendWsToAgent(id, message, agent = this.agentInfo(), clientRec = this.ensureClients().get(id)) {
         // The desktop is done with this socket (it answered wclose or werr):
@@ -690,7 +860,7 @@ export class TunnelDO extends DurableObject {
             return json(503, { error: 'Too many WebSockets on this relay' });
         }
 
-        const url = new URL(request.url);
+        const path = pathAndQuery(request.url);
         const id = this.nextId('w');
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair);
@@ -699,9 +869,10 @@ export class TunnelDO extends DurableObject {
         const rec = { ws: server, id, idBytes: encodeId(id), agentClosed: false };
         clients.set(id, rec);
         this._clientByWs.set(server, rec);
+        this._lastClient = rec;
         this.preOpenQueues.set(id, { frames: [], bytes: 0 });
         this.syncQueueKeepalive();
-        this.sendToAgent({ t: 'wopen', id, path: url.pathname + url.search });
+        this.sendToAgent({ t: 'wopen', id, path });
         return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -709,7 +880,7 @@ export class TunnelDO extends DurableObject {
         const agent = this.agentInfo();
         if (!agent) return offline();
 
-        const url = new URL(request.url);
+        const path = pathAndQuery(request.url);
         const id = this.nextId('h');
         // Protocol 2 streams the body after `hreq`; protocol 1 sends it whole.
         const streaming = agent.proto >= 2 && request.body !== null;
@@ -753,7 +924,7 @@ export class TunnelDO extends DurableObject {
             headResolve: null,
             headersSent: false,
             timer: null,
-            credit: BODY_WINDOW, // request body bytes the desktop has room for
+            credit: this.bodyWin, // request body bytes the desktop has room for
             wake: null, // resolves a body pump waiting for credit
             enqueued: 0, // response body bytes handed to the stream
             acked: 0, // ...and acknowledged to the desktop (protocol 3)
@@ -769,7 +940,7 @@ export class TunnelDO extends DurableObject {
             entry.timer = setTimeout(() => {
                 if (this.pending.get(id) === entry && !entry.headersSent) {
                     this.pending.delete(id);
-                    this.sendToAgent({ t: 'hcancel', id });
+                    this.sendRawToAgent(formatHcancel(id));
                     entry.headResolve({ status: 504, error: true, message: 'Desktop did not respond in time' });
                 }
             }, HEAD_TIMEOUT_MS);
@@ -779,7 +950,9 @@ export class TunnelDO extends DurableObject {
         // Protocol 3: bytes the phone's response has taken out of this queue
         // are acknowledged, so the desktop keeps at most its window queued
         // here for a phone that reads slowly — and only on this stream.
-        const QUEUE_MARK = 256 * 1024;
+        // Scales from 256 KiB (at default 1 MiB window) up to 1 MiB (at >= 16 MiB)
+        // to cut ReadableStream pull() wakeups 4x on large downloads.
+        const QUEUE_MARK = Math.min(1024 * 1024, Math.max(256 * 1024, Math.floor(this.streamWin / 16)));
         const acks = agent.proto >= 3;
         const stream = new ReadableStream(
             {
@@ -825,7 +998,7 @@ export class TunnelDO extends DurableObject {
             if (self.pending.get(id) === entry) {
                 self.pending.delete(id);
                 clearTimeout(entry.timer);
-                self.sendToAgent({ t: 'hcancel', id });
+                self.sendRawToAgent(formatHcancel(id));
                 entry.close?.();
                 entry.wake?.();
             }
@@ -839,7 +1012,7 @@ export class TunnelDO extends DurableObject {
             t: 'hreq',
             id,
             method: request.method,
-            path: url.pathname + url.search,
+            path,
             headers,
             b: body ? b64encode(body) : undefined,
             ...(streaming ? { stream: true } : {}),
@@ -904,17 +1077,71 @@ export class TunnelDO extends DurableObject {
             if (!live()) return;
             this.pending.delete(id);
             clearTimeout(entry.timer);
-            this.sendToAgent({ t: 'hcancel', id });
+            this.sendRawToAgent(formatHcancel(id));
             if (!entry.headersSent) entry.headResolve?.({ status, error: true, message });
             else entry.fail?.(message);
         };
         // Request bodies arrive in small reads (4 KiB in workerd), and a
         // WebSocket message per read is slow. Coalesce reads into slices of
-        // up to BODY_SLICE; a slice is sent early when the phone pauses, so a
-        // trickling body still reaches the desktop as it comes.
+        // up to BODY_SLICE using ONE reusable deadline timer per slice (instead
+        // of setTimeout/clearTimeout/Promise.race on every 4 KiB chunk — ~64x
+        // fewer timer operations per upload) and encode directly from `parts`
+        // (single allocation + single memcpy instead of concat + re-copy).
         const parts = [];
         let pendingBytes = 0;
+        let deadline = null;
+        let waitResolve = null;
+        let readState = 0; // 0 = pending, 1 = value, 2 = error
+        let readResult = null;
+        let readErr = null;
+        const clearDeadline = () => {
+            if (deadline !== null) {
+                clearTimeout(deadline);
+                deadline = null;
+            }
+        };
+        const startRead = () => {
+            readState = 0;
+            reader.read().then(
+                res => {
+                    readState = 1;
+                    readResult = res;
+                    const r = waitResolve;
+                    if (r) {
+                        waitResolve = null;
+                        r(res);
+                    }
+                },
+                err => {
+                    readState = 2;
+                    readErr = err;
+                    const r = waitResolve;
+                    if (r) {
+                        waitResolve = null;
+                        r(READ_ERR);
+                    }
+                }
+            );
+        };
+        const nextRead = () => {
+            if (readState === 1) return readResult;
+            if (readState === 2) throw readErr;
+            if (pendingBytes > 0 && deadline === null) {
+                deadline = setTimeout(() => {
+                    deadline = null;
+                    const r = waitResolve;
+                    if (r) {
+                        waitResolve = null;
+                        r(TIMEOUT);
+                    }
+                }, COALESCE_MS);
+            }
+            return new Promise(resolve => {
+                waitResolve = resolve;
+            });
+        };
         const flush = async () => {
+            clearDeadline();
             if (!pendingBytes) return true;
             while (entry.credit <= 0 && live()) {
                 if (!(await this.creditFor(entry))) {
@@ -923,34 +1150,40 @@ export class TunnelDO extends DurableObject {
                 }
             }
             if (!live()) return false;
-            const slice = parts.length === 1 ? parts[0] : concatBytes(parts, pendingBytes);
+            const total = pendingBytes;
+            const ok =
+                parts.length === 1
+                    ? this.sendBinaryPreToAgent(BIN.HBODY, idBytes, parts[0])
+                    : this.sendBinaryPartsToAgent(BIN.HBODY, idBytes, parts, total);
             parts.length = 0;
             pendingBytes = 0;
-            if (!this.sendBinaryPreToAgent(BIN.HBODY, idBytes, slice)) {
+            if (!ok) {
                 abort(502, 'Desktop disconnected from relay');
                 return false;
             }
-            entry.credit -= slice.byteLength;
+            entry.credit -= total;
             return true;
         };
         let size = 0;
-        let read = reader.read();
+        startRead();
         try {
             for (;;) {
-                const next = pendingBytes ? await readWithin(read) : await read;
+                const next = readState === 1 ? readResult : await nextRead();
+                if (next === READ_ERR) throw readErr;
                 if (next === TIMEOUT) {
                     if (!(await flush())) return giveUp();
                     continue;
                 }
                 if (next.done) break;
-                read = reader.read();
-                if (!live()) return giveUp(); // the desktop already answered, or gave up
                 const value = next.value;
+                readResult = null;
+                startRead();
+                if (!live()) return giveUp(); // the desktop already answered, or gave up
                 size += value.byteLength;
                 if (size > maxBody) return abort(413, 'Request body too large');
                 for (let offset = 0; offset < value.byteLength; ) {
                     const take = Math.min(value.byteLength - offset, BODY_SLICE - pendingBytes);
-                    parts.push(value.subarray(offset, offset + take));
+                    parts.push(offset === 0 && take === value.byteLength ? value : value.subarray(offset, offset + take));
                     pendingBytes += take;
                     offset += take;
                     if (pendingBytes >= BODY_SLICE && !(await flush())) return giveUp();
@@ -961,9 +1194,11 @@ export class TunnelDO extends DurableObject {
             if (!(await flush())) return;
         } catch {
             return abort(400, 'Failed to read request body');
+        } finally {
+            clearDeadline();
         }
         if (!live()) return;
-        this.sendToAgent({ t: 'hreqend', id });
+        this.sendRawToAgent(formatHreqend(id));
         if (!entry.headersSent) armHeadTimer();
     }
 
@@ -986,25 +1221,117 @@ export class TunnelDO extends DurableObject {
     }
 
     onBinaryFrame(message, proto = this.agentProto()) {
-        const frame = decodeBinary(message);
-        if (!frame) return;
-        if (frame.kind === BIN.HCHUNK) {
-            this.pending.get(frame.id)?.enqueue?.(frame.data);
+        if (!decodeBinaryInto(message, decodedFrame)) return;
+        const { kind, id, data } = decodedFrame;
+        decodedFrame.data = null;
+        if (kind === BIN.HCHUNK) {
+            this.pending.get(id)?.enqueue?.(data);
             return;
         }
-        if (frame.kind !== BIN.WBIN && frame.kind !== BIN.WTEXT) return;
-        const client = this.clientSocket(frame.id);
+        if (kind !== BIN.WBIN && kind !== BIN.WTEXT) return;
+        const client = this.clientSocket(id);
         if (!client) return;
         try {
-            client.send(frame.kind === BIN.WTEXT ? textDecoder.decode(frame.data) : frame.data);
+            client.send(kind === BIN.WTEXT ? textDecoder.decode(data) : data);
             // A Workers WebSocket reports no backpressure: what it took is delivered.
-            if (proto >= 3) this.acks.add(frame.id, frame.data.byteLength);
+            if (proto >= 3) this.acks.add(id, data.byteLength);
         } catch {
             /* client gone */
         }
     }
 
-    async webSocketMessage(ws, message) {
+    async handleRegister(ws, frame, isRegisteredAgent, attachment) {
+        // One register per socket: a second one (a retried frame) must not
+        // re-run the gate and close a socket that is already admitted.
+        if (isRegisteredAgent || attachment.registered || attachment.registering) return;
+        ws.serializeAttachment({ ...attachment, registering: true });
+        // Access gate: a signed relay token (RELAY_TOKEN_SECRET), a shared
+        // key (RELAY_REGISTRATION_KEY), or open — see shared.mjs.
+        const auth = await authorize(this.env, frame.key);
+        // The socket may have gone away while the gate was checked.
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!auth.ok) {
+            ws.send(JSON.stringify({ t: 'error', message: auth.message }));
+            ws.close(auth.code, auth.reason);
+            return;
+        }
+        const account = auth.subject;
+        // The DO is named by the token hash (after an optional
+        // `<hint>:` prefix), so a mismatched register frame means the
+        // agent dialled the wrong tunnel.
+        const fullName = String(this.ctx.id.name || '');
+        const colon = fullName.indexOf(':');
+        const myHint = colon > 0 ? fullName.slice(0, colon) : '';
+        const myHash = colon > 0 ? fullName.slice(colon + 1) : fullName;
+        if (frame.tokenHash !== myHash) {
+            ws.send(JSON.stringify({ t: 'error', message: 'Token hash mismatch' }));
+            ws.close(4002, 'Token hash mismatch');
+            return;
+        }
+        let replaced = false;
+        const parked = !this.agentInfo() && this.ensureClients().size > 0;
+        for (const other of this.ctx.getWebSockets('agent')) {
+            if (other !== ws) {
+                replaced = true;
+                // Unregister first: if the old socket is half-open (the
+                // desktop's heartbeat already gave up on it), its close
+                // event may arrive minutes later or never, and must not
+                // then tear down tunnels that belong to this new agent.
+                try {
+                    other.serializeAttachment({ role: 'agent', registered: false, replaced: true });
+                } catch {
+                    /* ignore */
+                }
+                try {
+                    other.close(4000, 'Replaced by a newer connection');
+                } catch {
+                    /* ignore */
+                }
+            }
+        }
+        // Every bridged phone socket was paired with a responder on the
+        // previous agent connection, which the desktop has torn down. Left
+        // open, the phone keeps sending into a socket id the new agent has
+        // never heard of: the edge still answers its pings, so it never
+        // redials, and every request times out (Node edition: Agent.destroy).
+        //
+        // Resume: a desktop that lists the phone sockets it still holds
+        // (`resume`) keeps those; each phone socket's fate is its own.
+        const resume = Array.isArray(frame.resume) ? new Set(frame.resume.map(String)) : null;
+        let resumed = null;
+        if (resume) resumed = this.resumeTunnels(resume);
+        else if (replaced || parked) this.dropTunnels('Desktop reconnected');
+        const proto = negotiateProtocol(frame.proto, relayProtocol(this.env));
+        const registeredAt = Date.now();
+        ws.serializeAttachment({ role: 'agent', registered: true, account, proto, resume: !!resume, registeredAt });
+        this._agent = { ws, proto, resume: !!resume, account, registeredAt };
+        // Clear any pending resume-grace alarm without touching DO storage on fresh registrations.
+        if (this._alarmSet || parked || (resumed && resumed.length > 0)) {
+            this._alarmSet = false;
+            this.ctx.waitUntil(this.ctx.storage.deleteAlarm().catch(() => {}));
+        }
+        ws.send(
+            JSON.stringify({
+                t: 'registered',
+                proto,
+                ...(proto >= 3 ? { window: this.streamWin } : {}),
+                ...(myHint ? { region: myHint } : {}),
+                ...(resumed ? { resumed: resumed.map(r => r.id) } : {}),
+            })
+        );
+        // Only now: the desktop must know the resumed ids before their messages arrive.
+        for (const { id, rec, items } of resumed || []) for (const item of items) this.sendWsToAgent(id, item, this._agent, rec);
+        // In auto multi-region mode, evict any stale/competing registration in sibling regions
+        // when this is a fresh placement (not resuming/replacing inside the same DO).
+        if (isAutoLocation(this.env) && !replaced && !(resumed && resumed.length > 0)) {
+            this.ctx.waitUntil(this.evictOtherRegions(myHash, myHint, registeredAt));
+        }
+        if (account) console.log(`[relay] agent registered for account ${account}${myHint ? ` (${myHint})` : ''}`);
+    }
+
+    // Synchronous on the hot data path (zero Promise allocation per frame);
+    // returns a Promise only for async `register` and `push` control frames.
+    webSocketMessage(ws, message) {
         // Hot path: avoid ctx.getWebSockets() and ws.deserializeAttachment() FFI on every frame.
         const currentAgent = this.agentInfo();
         if (currentAgent?.ws === ws) {
@@ -1076,102 +1403,18 @@ export class TunnelDO extends DurableObject {
         }
 
         if (frame.t === 'register') {
-            // One register per socket: a second one (a retried frame) must not
-            // re-run the gate and close a socket that is already admitted.
-            if (isRegisteredAgent || attachment.registered || attachment.registering) return;
-            ws.serializeAttachment({ ...attachment, registering: true });
-            // Access gate: a signed relay token (RELAY_TOKEN_SECRET), a shared
-            // key (RELAY_REGISTRATION_KEY), or open — see shared.mjs.
-            const auth = await authorize(this.env, frame.key);
-            // The socket may have gone away while the gate was checked.
-            if (ws.readyState !== WebSocket.OPEN) return;
-            if (!auth.ok) {
-                ws.send(JSON.stringify({ t: 'error', message: auth.message }));
-                ws.close(auth.code, auth.reason);
-                return;
-            }
-            const account = auth.subject;
-            // The DO is named by the token hash (after an optional
-            // `<hint>:` prefix), so a mismatched register frame means the
-            // agent dialled the wrong tunnel.
-            const fullName = String(this.ctx.id.name || '');
-            const colon = fullName.indexOf(':');
-            const myHint = colon > 0 ? fullName.slice(0, colon) : '';
-            const myHash = colon > 0 ? fullName.slice(colon + 1) : fullName;
-            if (frame.tokenHash !== myHash) {
-                ws.send(JSON.stringify({ t: 'error', message: 'Token hash mismatch' }));
-                ws.close(4002, 'Token hash mismatch');
-                return;
-            }
-            let replaced = false;
-            const parked = !this.agentInfo() && this.ensureClients().size > 0;
-            for (const other of this.ctx.getWebSockets('agent')) {
-                if (other !== ws) {
-                    replaced = true;
-                    // Unregister first: if the old socket is half-open (the
-                    // desktop's heartbeat already gave up on it), its close
-                    // event may arrive minutes later or never, and must not
-                    // then tear down tunnels that belong to this new agent.
-                    try {
-                        other.serializeAttachment({ role: 'agent', registered: false, replaced: true });
-                    } catch {
-                        /* ignore */
-                    }
-                    try {
-                        other.close(4000, 'Replaced by a newer connection');
-                    } catch {
-                        /* ignore */
-                    }
-                }
-            }
-            // Every bridged phone socket was paired with a responder on the
-            // previous agent connection, which the desktop has torn down. Left
-            // open, the phone keeps sending into a socket id the new agent has
-            // never heard of: the edge still answers its pings, so it never
-            // redials, and every request times out (Node edition: Agent.destroy).
-            //
-            // Resume: a desktop that lists the phone sockets it still holds
-            // (`resume`) keeps those; each phone socket's fate is its own.
-            const resume = Array.isArray(frame.resume) ? new Set(frame.resume.map(String)) : null;
-            let resumed = null;
-            if (resume) resumed = this.resumeTunnels(resume);
-            else if (replaced || parked) this.dropTunnels('Desktop reconnected');
-            const proto = negotiateProtocol(frame.proto, relayProtocol(this.env));
-            const registeredAt = Date.now();
-            ws.serializeAttachment({ role: 'agent', registered: true, account, proto, resume: !!resume, registeredAt });
-            this._agent = { ws, proto, resume: !!resume, account, registeredAt };
-            // Clear any pending resume-grace alarm so the DO doesn't wake needlessly later.
-            this.ctx.waitUntil(this.ctx.storage.deleteAlarm().catch(() => {}));
-            ws.send(
-                JSON.stringify({
-                    t: 'registered',
-                    proto,
-                    ...(proto >= 3 ? { window: streamWindow(this.env.FLOW_STREAM_WINDOW_KB) } : {}),
-                    ...(myHint ? { region: myHint } : {}),
-                    ...(resumed ? { resumed: resumed.map(r => r.id) } : {}),
-                })
-            );
-            // Only now: the desktop must know the resumed ids before their messages arrive.
-            for (const { id, items } of resumed || []) for (const item of items) this.sendWsToAgent(id, item, this._agent);
-            // In auto multi-region mode, evict any stale/competing registration in sibling regions
-            // when this is a fresh placement (not resuming/replacing inside the same DO).
-            if (isAutoLocation(this.env) && !replaced && !(resumed && resumed.length > 0)) {
-                this.ctx.waitUntil(this.evictOtherRegions(myHash, myHint, registeredAt));
-            }
-            if (account) console.log(`[relay] agent registered for account ${account}${myHint ? ` (${myHint})` : ''}`);
-            return;
+            return this.handleRegister(ws, frame, isRegisteredAgent, attachment);
         }
 
         if (!isRegisteredAgent && !attachment?.registered) return;
 
         switch (frame.t) {
             case 'push':
-                await this.handlePush(frame);
-                return;
+                return this.handlePush(frame);
             case 'hres': {
                 const entry = this.pending.get(frame.id);
                 if (!entry) {
-                    this.sendToAgent({ t: 'hcancel', id: frame.id });
+                    this.sendRawToAgent(formatHcancel(frame.id));
                     return;
                 }
                 clearTimeout(entry.timer);
@@ -1196,7 +1439,7 @@ export class TunnelDO extends DurableObject {
                 const entry = this.pending.get(frame.id);
                 const n = Number(frame.n);
                 if (!entry || !(n > 0)) return;
-                entry.credit = Math.min(BODY_WINDOW, entry.credit + n);
+                entry.credit = Math.min(this.bodyWin, entry.credit + n);
                 if (entry.credit > 0) entry.wake?.();
                 break;
             }
@@ -1241,7 +1484,10 @@ export class TunnelDO extends DurableObject {
                 const wid = String(frame.id);
                 const queue = this.preOpenQueues.get(wid);
                 if (this.preOpenQueues.delete(wid)) this.syncQueueKeepalive();
-                for (const queued of queue?.frames || []) this.sendWsToAgent(wid, queued);
+                if (queue?.frames.length) {
+                    const rec = this.ensureClients().get(wid);
+                    for (const queued of queue.frames) this.sendWsToAgent(wid, queued, currentAgent, rec);
+                }
                 break;
             }
             case 'werr': {
@@ -1273,7 +1519,11 @@ export class TunnelDO extends DurableObject {
     }
 
     clientSocket(id) {
-        return this.ensureClients().get(id)?.ws || null;
+        const last = this._lastClient;
+        if (last && last.id === id) return last.ws;
+        const rec = this.ensureClients().get(id);
+        if (rec) this._lastClient = rec;
+        return rec?.ws || null;
     }
 
     closeClientSocket(id, code, reason) {
@@ -1318,6 +1568,7 @@ export class TunnelDO extends DurableObject {
         const cachedClient = this._clientByWs.get(ws);
         if (cachedClient) {
             this._clientByWs.delete(ws);
+            if (this._lastClient?.ws === ws) this._lastClient = null;
             if (this._clients?.get(cachedClient.id)?.ws === ws) this._clients.delete(cachedClient.id);
         }
         const attachment = ws.deserializeAttachment() || {};
@@ -1326,6 +1577,7 @@ export class TunnelDO extends DurableObject {
                 // A desktop that resumes is usually back in seconds: fail
                 // in-flight requests, but keep the phone sockets waiting.
                 this.failRequests();
+                this._alarmSet = true;
                 await this.ctx.storage.setAlarm(Date.now() + resumeGraceMs(this.env));
             } else {
                 // Desktop went away: fail in-flight requests, drop bridged sockets.
@@ -1335,6 +1587,7 @@ export class TunnelDO extends DurableObject {
             const cid = String(attachment.id);
             this.preOpenQueues.delete(cid);
             this.parked.delete(cid);
+            if (this._lastClient?.id === cid && this._lastClient.ws === ws) this._lastClient = null;
             if (this._clients?.get(cid)?.ws === ws) this._clients.delete(cid);
             this.syncQueueKeepalive();
             if (!attachment.agentClosed && !cachedClient?.agentClosed) {
@@ -1345,6 +1598,7 @@ export class TunnelDO extends DurableObject {
 
     /** Fail in-flight requests and close every bridged phone socket. */
     dropTunnels(reason) {
+        this._lastClient = null;
         this.parked.clear();
         // failRequests empties the queues and stops the timer holding the DO
         // awake for them, before the sockets below are closed.
@@ -1402,9 +1656,10 @@ export class TunnelDO extends DurableObject {
         const kept = [];
         for (const rec of this.ensureClients().values()) {
             if (ids.has(rec.id)) {
-                kept.push({ id: rec.id, items: this.parked.get(rec.id)?.items || [] });
+                kept.push({ id: rec.id, rec, items: this.parked.get(rec.id)?.items || [] });
                 continue;
             }
+            if (this._lastClient === rec) this._lastClient = null;
             // The desktop already dropped this one (it was not in `resume`):
             // its close must not come back to the desktop as a wclose.
             this.markAgentClosed(rec.id);
@@ -1421,6 +1676,7 @@ export class TunnelDO extends DurableObject {
 
     /** The resume grace ran out: a desktop that did not come back loses its phones. */
     async alarm() {
+        this._alarmSet = false;
         if (!this.agentSocket()) this.dropTunnels('Desktop disconnected');
     }
 

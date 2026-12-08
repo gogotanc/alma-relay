@@ -4,15 +4,23 @@ import { createHash, createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
     AUTO_LOCATION_HINTS,
+    AckBatcher,
     BIN,
+    BODY_WINDOW,
+    MIN_BODY_WINDOW,
     ackEagerForWindow,
     b64decode,
     b64encode,
+    bodyWindow,
     decodeBinary,
+    decodeBinaryInto,
     encodeBinary,
+    encodeBinaryParts,
     encodeBinaryPre,
     encodeId,
     formatAck,
+    formatHcancel,
+    formatHreqend,
     selectLocationHint,
     sha256hex,
     turnCredentials,
@@ -249,5 +257,96 @@ describe('v1.8.0 performance fast paths', () => {
             notes.map(n => n.token)
         );
         assert.ok(res.every(r => r.status === 200));
+    });
+});
+
+describe('v1.9.0 framing, AckBatcher, and bodyWindow', () => {
+    it('encodeBinaryParts matches encodeBinaryPre for 0, 1, and many slices including UTF-8 ids', () => {
+        for (const id of ['h1', 'w99-123456', '流-🚀']) {
+            const idBytes = encodeId(id);
+            const empty = encodeBinaryParts(BIN.HBODY, idBytes, [], 0);
+            assert.deepEqual(Array.from(empty), Array.from(encodeBinaryPre(BIN.HBODY, idBytes, new Uint8Array(0))));
+
+            const one = new Uint8Array([10, 20, 30]);
+            assert.deepEqual(
+                Array.from(encodeBinaryParts(BIN.HBODY, idBytes, [one], one.byteLength)),
+                Array.from(encodeBinaryPre(BIN.HBODY, idBytes, one))
+            );
+
+            const parts = [new Uint8Array([1, 2]), new Uint8Array([3, 4, 5]), new Uint8Array([6])];
+            const joined = new Uint8Array([1, 2, 3, 4, 5, 6]);
+            const enc = encodeBinaryParts(BIN.HBODY, idBytes, parts, joined.byteLength);
+            assert.deepEqual(Array.from(enc), Array.from(encodeBinaryPre(BIN.HBODY, idBytes, joined)));
+            const dec = decodeBinary(enc);
+            assert.equal(dec.kind, BIN.HBODY);
+            assert.equal(dec.id, id);
+            assert.deepEqual(Array.from(dec.data), Array.from(joined));
+        }
+    });
+
+    it('decodeBinaryInto handles 4+ interleaved stream ids and malformed input without throwing', () => {
+        const out = { kind: 0, id: '', data: null };
+        assert.equal(decodeBinaryInto(new Uint8Array([1]), out), false);
+        assert.equal(decodeBinaryInto(new Uint8Array([1, 5, 65, 66]), out), false);
+
+        const ids = ['w1', 'w2', 'w3', 'w4', 'w5-extra', '流-6'];
+        const frames = ids.map((id, i) => encodeBinary(BIN.WBIN, id, new Uint8Array([i, i + 1, i + 2])));
+        for (let round = 0; round < 5; round++) {
+            for (let i = 0; i < ids.length; i++) {
+                assert.equal(decodeBinaryInto(frames[i], out), true);
+                assert.equal(out.kind, BIN.WBIN);
+                assert.equal(out.id, ids[i]);
+                assert.deepEqual(Array.from(out.data), [i, i + 1, i + 2]);
+            }
+        }
+    });
+
+    it('AckBatcher clears dangling timer on eager flush and supports re-entrant sends cleanly', () => {
+        const sent = [];
+        const batcher = new AckBatcher(
+            (id, n) => {
+                sent.push([id, n]);
+                if (id === 'reenter') batcher.add('followup', 10);
+            },
+            { eager: 100, delayMs: 5000 }
+        );
+        batcher.add('s1', 40);
+        assert.notEqual(batcher.timer, null);
+        batcher.add('s1', 60); // eager hit -> clears owed AND timer immediately
+        assert.equal(batcher.timer, null);
+        assert.deepEqual(sent, [['s1', 100]]);
+
+        // Multi-stream flush with re-entrant add keeps new entry queued without loss.
+        sent.length = 0;
+        batcher.add('reenter', 20);
+        batcher.add('s2', 30);
+        batcher.flush();
+        assert.deepEqual(sent, [
+            ['reenter', 20],
+            ['s2', 30],
+        ]);
+        assert.equal(batcher.owed.get('followup'), 10);
+        batcher.flush();
+        assert.deepEqual(sent, [
+            ['reenter', 20],
+            ['s2', 30],
+            ['followup', 10],
+        ]);
+        batcher.clear();
+        assert.equal(batcher.timer, null);
+    });
+
+    it('bodyWindow and fast control formatters handle defaults, clamps, and escaping', () => {
+        assert.equal(bodyWindow(undefined), BODY_WINDOW);
+        assert.equal(bodyWindow(''), BODY_WINDOW);
+        assert.equal(bodyWindow(0), BODY_WINDOW);
+        assert.equal(bodyWindow(-10), BODY_WINDOW);
+        assert.equal(bodyWindow(1), MIN_BODY_WINDOW);
+        assert.equal(bodyWindow('16384'), 16 * 1024 * 1024);
+
+        assert.equal(formatHcancel('h42-99'), '{"t":"hcancel","id":"h42-99"}');
+        assert.equal(formatHcancel('a"b\\c'), JSON.stringify({ t: 'hcancel', id: 'a"b\\c' }));
+        assert.equal(formatHreqend('h42-99'), '{"t":"hreqend","id":"h42-99"}');
+        assert.equal(formatHreqend('a"b'), JSON.stringify({ t: 'hreqend', id: 'a"b' }));
     });
 });
