@@ -1,5 +1,5 @@
 package: cloud.lazycat.app.alma-relay
-version: 1.10.0
+version: 1.10.1
 name: Alma Relay
 description: Self-hosted relay for Alma Remote Access
 author: yetone
